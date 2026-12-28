@@ -21,6 +21,14 @@ function showError(form, text) {
   box.textContent = text
 }
 
+// ── รหัสผ่านชั่วคราวที่แอพตั้งให้ ใช้ล็อกกุญแจในลิงก์ด้วย จึงต้องเดาไม่ได้ (web/invite.js) ──
+const LETTERS = 'abcdefghjkmnpqrstuvwxyz23456789'
+for (const input of $$('input[data-temp]')) input.value = [...crypto.getRandomValues(new Uint32Array(12))].map((n) => LETTERS[n % LETTERS.length]).join('')
+for (const el of $$('[data-temp-for]')) {
+  const made = JSON.parse(sessionStorage.getItem('temp') ?? '{}')
+  if (made.username === el.dataset.tempFor) el.textContent = `รหัสผ่านชั่วคราว: ${made.password}`
+}
+
 for (const form of $$('form[data-auth]')) {
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
@@ -34,6 +42,8 @@ for (const form of $$('form[data-auth]')) {
     button.disabled = true
     try {
       for (const input of inputs) form.elements[input.dataset.key].value = await deriveKey(username, input.value)
+      // หน้าถัดไปแสดงให้เจ้าของบอกผู้ดูแลได้ หายเมื่อปิดหน้าต่าง
+      if (fresh?.hasAttribute('data-temp')) sessionStorage.setItem('temp', JSON.stringify({ username: username.trim().toLowerCase(), password: fresh.value }))
       form.submit()
     } catch {
       button.disabled = false
@@ -94,9 +104,21 @@ for (const form of $$('form:not([data-auth])')) {
       return
     }
     setTimeout(() => $$('button', form).forEach((b) => (b.disabled = true)))
+    if (form.method === 'post') waiting = setTimeout(() => form.append(Object.assign(document.createElement('p'), { className: 'hint', role: 'status', textContent: 'กำลังบันทึก รอสักครู่ อย่าเพิ่งเปิดหน้าอื่น' })), 1000)
   })
 }
-addEventListener('pageshow', () => $$('button[disabled]').forEach((b) => (b.disabled = false)))
+let waiting
+addEventListener('pageshow', (e) => {
+  clearTimeout(waiting)
+  $$('button[disabled]').forEach((b) => (b.disabled = false))
+  // หน้าที่เบราว์เซอร์จำไว้ยังแสดงข้อมูลหอหลังออกจากระบบหรือลบข้อมูลออกจากเครื่องแล้ว
+  if (!e.persisted) return
+  if ($$('form[action="/_forget"]').length) return location.reload()
+  if (document.body.classList.contains('app')) fetch('/github-save').then((r) => (r.redirected || r.status === 401) && location.reload(), () => {})
+})
+// แอพเปิดสำเร็จแล้ว เริ่มนับใหม่ (web/boot.js)
+sessionStorage.setItem('boot', '0')
+if (matchMedia('(display-mode: standalone)').matches) navigator.storage?.persist?.().catch(() => {})
 // ฟอร์มที่ไม่ผ่านอาจอยู่ล่างจอ เลื่อนไปให้เห็นว่ายังไม่ได้บันทึก
 document.querySelector('form .msg.bad')?.scrollIntoView({ block: 'center' })
 
