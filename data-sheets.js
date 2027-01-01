@@ -34,7 +34,7 @@ export const LABELS = {
   item: { rent: 'ค่าเช่า', electric: 'ค่าไฟ', water: 'ค่าน้ำ', charge: 'ค่าบริการ', late_fee: 'ค่าปรับ', adjust: 'ปรับยอด', credit: 'หักยอดที่จ่ายเกินไว้' },
   payment: { pending: 'รอตรวจ', approved: 'รับแล้ว', rejected: 'ไม่ผ่านหรือยกเลิก' },
   method: { transfer: 'โอนเงิน', cash: 'เงินสด', deposit: 'หักจากเงินประกัน' },
-  deposit: { receive: 'รับเงิน', refund: 'คืนเงิน', deduct: 'หักค่าใช้จ่าย', forfeit: 'ริบเงินจอง' },
+  deposit: { receive: 'รับเงิน', refund: 'คืนเงิน', deduct: 'หักค่าใช้จ่าย', forfeit: 'ริบเงินจอง', collect: 'รับหลังย้ายออก' },
   meter: { electric: 'ไฟ', water: 'น้ำ' },
   reading: { monthly: 'ประจำเดือน', move_in: 'ตอนเข้าอยู่', move_out: 'ตอนย้ายออก', initial: 'เลขตั้งต้น' },
   moveOut: { draft: 'กำลังตรวจห้อง', final: 'ปิดสัญญาแล้ว' },
@@ -43,6 +43,7 @@ export const LABELS = {
   repair: { new: 'แจ้งใหม่', scheduled: 'นัดช่างแล้ว', in_progress: 'กำลังซ่อม', done: 'ซ่อมเสร็จ', cancelled: 'ยกเลิก' },
   chargedTo: { property: 'หอ', tenant: 'ผู้เช่า' },
   source: { staff: 'พนักงาน', line: 'ผู้เช่าทาง LINE' },
+  paymentSource: { staff: 'พนักงาน', line: 'ผู้เช่าทาง LINE', moveout: 'ใบสรุปย้ายออก' },
   vehicle: { car: 'รถยนต์', motorcycle: 'มอเตอร์ไซค์', other: 'อื่นๆ' },
   role: { owner: 'เจ้าของ', caretaker: 'ผู้ดูแล' },
   rentTiming: { advance: 'เก็บล่วงหน้า', arrears: 'เก็บย้อนหลัง' },
@@ -139,11 +140,24 @@ export function dataSheets(tables) {
   // ── เงิน ──
   const isVoid = (v) => v?.status === 'void'
   const billPaid = (v) => (isVoid(v) ? 0 : sum((paymentsOf.get(v.id) ?? []).filter((p) => p.status === 'approved'), (p) => p.amount))
-  const depositAmount = (d) => (d.kind === 'receive' ? d.amount : -d.amount)
+  // ค่าใช้จ่ายที่รับหลังย้ายออกอยู่ในตารางเดียวกันแต่ไม่ใช่เงินประกัน
+  const depositAmount = (d) => (d.kind === 'collect' ? 0 : d.kind === 'receive' ? d.amount : -d.amount)
   const depositLeft = (k) => sum(depositsOf.get(k.id) ?? [], depositAmount)
+  /** เงินที่คนย้ายออกแล้วจ่ายเพิ่ม ใบสรุปรุ่นก่อนรับทั้งยอดครั้งเดียวและไม่มีแถวบอกไว้ ดู src/lib/moveout.ts */
+  const owing = (m) => m.status === 'final' && m.net < 0
+  const paidLater = new Map(t('move_outs').filter(owing).map((m) => {
+    const list = [
+      ...t('payments').filter((p) => p.source === 'moveout' && p.status === 'approved' && invoices.get(p.invoice_id)?.contract_id === m.contract_id),
+      ...(depositsOf.get(m.contract_id) ?? []).filter((d) => d.kind === 'collect'),
+    ]
+    return [m.contract_id, !list.length && m.settled_method ? -m.net : sum(list, (r) => r.amount)]
+  }))
+  const closed = new Set(t('move_outs').filter((m) => owing(m) && m.settled_on).map((m) => m.contract_id))
+  const unpaid = (v) => (isVoid(v) ? null : Math.max(0, v.total - billPaid(v)))
+  const billLost = (v) => (closed.has(v.contract_id) ? unpaid(v) || null : null)
   // แถวร่างเก็บเฉพาะรายการที่พิมพ์เพิ่มเองก่อนออกบิล ยังไม่ใช่บิล
   const bills = sorted(t('invoices').filter((v) => v.status !== 'draft'), (v) => v.period, (v) => roomKey(contract(v)?.room_id))
-  const billItems = bills.flatMap((v) => sorted(itemsOf.get(v.id) ?? [], (i) => i.sort))
+  const billItems = bills.flatMap((v) => sorted((itemsOf.get(v.id) ?? []).filter((i) => i.amount || i.kind !== 'credit'), (i) => i.sort)) // รายการหักเงินจ่ายล่วงหน้าที่คืนหมดแล้วเหลือ 0 บาท
   /** ผลรวมของรายการบางชนิดในบิล ค่าซ่อมอยู่ในช่องอื่นๆ เหมือนไฟล์รายงาน */
   const part = (kind, field) => (v) => {
     const list = (itemsOf.get(v.id) ?? []).filter((i) => i.kind === kind && i.repair_id == null)
@@ -167,7 +181,8 @@ export function dataSheets(tables) {
   /** สัญญาปัจจุบันของผู้เช่า ถ้าไม่มีใช้ฉบับล่าสุด */
   const lastContract = (p) => {
     const all = sorted(contractsOf.get(p.id) ?? [], (k) => k.start_date)
-    return all.findLast((k) => k.status === 'active' || k.status === 'notice') ?? all.findLast((k) => k.status !== 'cancelled') ?? all.at(-1)
+    const last = (rows) => rows[rows.length - 1]
+    return last(all.filter((k) => k.status === 'active' || k.status === 'notice')) ?? last(all.filter((k) => k.status !== 'cancelled')) ?? last(all)
   }
 
   // ── ค่าจอดของรถอยู่ในค่าบริการของสัญญา ──
@@ -294,13 +309,13 @@ export function dataSheets(tables) {
       name: 'บิล', about: 'บิลทุกใบ แยกค่าเช่า น้ำ ไฟ ยอดที่รับแล้ว และยอดค้าง',
       rows: bills,
       cols: [
-        text('เลขที่บิล', 15, (v) => v.no), month('รอบบิล', (v) => v.period), ...lease(), text('สถานะ', 12, (v) => say('bill', v.status)),
+        text('เลขที่บิล', 15, (v) => v.no), month('รอบบิล', (v) => v.period), ...lease(), text('สถานะ', 12, (v) => (billLost(v) ? 'เก็บไม่ได้' : say('bill', v.status))),
         date('วันที่ออก', (v) => v.issue_date), date('ครบกำหนด', (v) => v.due_date),
         money('ค่าเช่า', part('rent', 'amount')), units('ไฟ (หน่วย)', part('electric', 'qty')), money('ค่าไฟ', part('electric', 'amount')),
         units('น้ำ (หน่วย)', part('water', 'qty')), money('ค่าน้ำ', part('water', 'amount')),
         money('ค่าปรับในบิล', part('late_fee', 'amount')), money('อื่นๆ', (v) => (isVoid(v) ? null : v.total - sum(MAIN, (kind) => part(kind, 'amount')(v) ?? 0))),
         money('ยอดบิล', (v) => (isVoid(v) ? null : v.total)), money('รับแล้ว', (v) => (isVoid(v) ? null : billPaid(v))),
-        money('ค้าง (ไม่รวมค่าปรับที่ยังเดินอยู่)', (v) => (isVoid(v) ? null : Math.max(0, v.total - billPaid(v))), 18), money('ยอดที่ยกเลิก', (v) => (isVoid(v) ? v.total : null)),
+        money('ค้าง (ไม่รวมค่าปรับที่ยังเดินอยู่)', (v) => (billLost(v) ? 0 : unpaid(v)), 18), money('เก็บไม่ได้', billLost), money('ยอดที่ยกเลิก', (v) => (isVoid(v) ? v.total : null)),
         money('ค่าปรับต่อวัน', (v) => v.late_fee_per_day), int('ผ่อนผัน (วัน)', (v) => v.late_fee_grace_days), money('ค่าปรับสูงสุด', (v) => v.late_fee_max),
         money('ค่าปรับที่เจ้าของกำหนดเอง', (v) => v.late_fee_override, 15), long('หมายเหตุ', 30, (v) => v.note), time('ทำรายการเมื่อ', (v) => v.created_at),
       ],
@@ -310,7 +325,7 @@ export function dataSheets(tables) {
       rows: billItems,
       cols: [
         text('เลขที่บิล', 15, (i) => billOf(i)?.no), month('รอบบิล', (i) => billOf(i)?.period), ...billLease, text('ชนิด', 18, (i) => say('item', i.kind)), text('รายการ', 34, (i) => i.label),
-        units('เลขครั้งก่อน', (i) => i.prev_reading), units('เลขครั้งนี้', (i) => i.curr_reading), units('จำนวน', (i) => i.qty), money('ราคาต่อหน่วย', (i) => i.unit_price),
+        units('เลขครั้งก่อน', (i) => i.prev_reading), units('เลขครั้งนี้', (i) => i.curr_reading), units('จำนวน', (i) => i.qty), money('ราคาต่อหน่วย', (i) => (i.kind === 'credit' ? i.amount : i.unit_price)),
         money('จำนวนเงิน', (i) => (isVoid(billOf(i)) ? null : i.amount)), money('ยอดที่ยกเลิก', (i) => (isVoid(billOf(i)) ? i.amount : null)),
         text('รายการเรียกเก็บ', 22, (i) => chargeTypes.get(i.charge_type_id)?.name), text('เลขที่งานซ่อม', 15, (i) => repairs.get(i.repair_id)?.no),
       ],
@@ -322,15 +337,15 @@ export function dataSheets(tables) {
         date('วันที่รับ', (p) => p.paid_on), text('เลขที่ใบเสร็จ', 16, (p) => p.receipt_no), text('เลขที่บิล', 15, (p) => billOf(p)?.no), month('รอบบิล', (p) => billOf(p)?.period), ...billLease,
         text('วิธีรับเงิน', 17, (p) => say('method', p.method)), text('สถานะ', 18, (p) => say('payment', p.status)),
         money('จำนวนเงิน', (p) => (counted(p) ? p.amount : null)), money('ยอดที่ไม่นับ (รอตรวจหรือยกเลิก)', (p) => (counted(p) ? null : p.amount), 18),
-        text('บันทึกจาก', 16, (p) => say('source', p.source)), text('เหตุผลที่ไม่รับหรือยกเลิก', 24, (p) => p.reject_reason),
+        text('บันทึกจาก', 16, (p) => say('paymentSource', p.source)), text('เหตุผลที่ไม่รับหรือยกเลิก', 24, (p) => p.reject_reason),
         text('ผู้ตรวจ', 16, (p) => who(p.reviewed_by)), time('ตรวจเมื่อ', (p) => p.reviewed_at), time('ทำรายการเมื่อ', (p) => p.created_at),
       ],
     },
     {
-      name: 'เงินประกัน', about: 'เงินประกันและเงินจอง รับเป็นบวก คืนหรือหักเป็นลบ รวมกันคือเงินที่ถืออยู่',
+      name: 'เงินประกัน', about: 'เงินประกันและเงินจอง รับเป็นบวก คืนหรือหักเป็นลบ รวมกันคือเงินที่ถืออยู่ ค่าใช้จ่ายที่รับหลังย้ายออกแยกอยู่ในช่องของตัวเอง',
       rows: sorted(t('deposit_transactions'), (d) => d.date),
       cols: [
-        date('วันที่', (d) => d.date), ...lease(), text('ประเภท', 15, (d) => say('deposit', d.kind)), money('จำนวนเงิน', depositAmount), text('วิธี', 14, (d) => say('method', d.method)),
+        date('วันที่', (d) => d.date), ...lease(), text('ประเภท', 15, (d) => say('deposit', d.kind)), money('จำนวนเงิน', (d) => depositAmount(d) || null), money('ค่าใช้จ่ายที่รับหลังย้ายออก', (d) => (d.kind === 'collect' ? d.amount : null), 18), text('วิธี', 14, (d) => say('method', d.method)),
         long('หมายเหตุ', 30, (d) => d.note), text('ผู้บันทึก', 16, (d) => who(d.created_by)), time('ทำรายการเมื่อ', (d) => d.created_at),
       ],
     },
@@ -411,7 +426,9 @@ export function dataSheets(tables) {
         units('เลขไฟครั้งก่อน', (m) => m.electric_prev, 13), units('เลขไฟวันออก', (m) => m.electric_reading, 13), money('ค่าไฟต่อหน่วย', (m) => m.electric_rate),
         units('เลขน้ำครั้งก่อน', (m) => m.water_prev, 13), units('เลขน้ำวันออก', (m) => m.water_reading, 13), money('ค่าน้ำต่อหน่วย', (m) => m.water_rate),
         money('เงินประกันที่ถือไว้', (m) => m.deposit_held, 15), money('หักรวม', (m) => m.total_deductions), money('คืนผู้เช่า (ติดลบคือผู้เช่าจ่ายเพิ่ม)', (m) => m.net, 18),
-        date('จ่ายหรือคืนเงินวันที่', (m) => m.settled_on), text('วิธี', 12, (m) => say('method', m.settled_method)), long('หมายเหตุ', 30, (m) => m.note),
+        money('รับเพิ่มแล้ว', (m) => paidLater.get(m.contract_id)), money('ยังรอรับ', (m) => (owing(m) ? (m.settled_on ? 0 : -m.net - paidLater.get(m.contract_id)) : null)),
+        money('เก็บไม่ได้', (m) => (owing(m) && m.settled_on ? -m.net - paidLater.get(m.contract_id) || null : null)),
+        date('จบเรื่องเงินวันที่', (m) => m.settled_on), text('วิธี', 12, (m) => say('method', m.settled_method)), long('หมายเหตุ', 30, (m) => m.note),
         text('ผู้ปิดสัญญา', 16, (m) => who(m.finalized_by)), time('ปิดสัญญาเมื่อ', (m) => m.finalized_at),
       ],
     },

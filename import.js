@@ -80,9 +80,9 @@ form?.elements.workbook.addEventListener('change', async (e) => {
     const data = extract(await readWorkbook(file))
     if (data.version == null) throw new Error('not the template')
     form.elements.data.value = JSON.stringify(data)
-    form.submit()
+    submitForm(form)
   } catch {
     e.target.value = ''
-    status.textContent = 'อ่านไฟล์นี้ไม่ได้ ใช้แม่แบบของแอพ และบันทึกเป็นไฟล์ .xlsx ที่ไม่ได้ตั้งรหัสผ่าน'
+    status.textContent = 'อ่านไฟล์นี้ไม่ได้ ใช้ไฟล์ Excel ที่ดาวน์โหลดจากข้อ 1 และอย่าตั้งรหัสผ่านให้ไฟล์'
   }
 })
